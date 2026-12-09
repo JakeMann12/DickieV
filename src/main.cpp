@@ -541,7 +541,7 @@ static void showGame() {
 // HTTPS response, which can otherwise block loop() for seconds.
 class CountdownTickingStream : public Stream {
  public:
-  explicit CountdownTickingStream(WiFiClientSecure& inner) : inner_(inner) {}
+  explicit CountdownTickingStream(Client& inner) : inner_(inner) {}
   int available() override { return inner_.available(); }
   int read() override {
     char value;
@@ -573,7 +573,7 @@ class CountdownTickingStream : public Stream {
   size_t write(uint8_t) override { return 0; }
 
  private:
-  WiFiClientSecure& inner_;
+  Client& inner_;
 };
 
 // ---------------------------------------------------------------------------
@@ -855,10 +855,12 @@ static void logHeap(const char* label) {
 static bool fetchLatestRelease(String& latestTag, String& assetUrl) {
   WiFiClientSecure client;
   client.setInsecure(); // tradeoff: accept self-signed / no cert validation
+  client.setTimeout(10000);
 
   HTTPClient http;
   // HTTP/1.0 avoids chunked transfer encoding so the body can be stream-parsed.
   http.useHTTP10(true);
+  http.setTimeout(10000);
   String url = "https://api.github.com/repos/" + githubOwner + "/" + githubRepo + "/releases/latest";
   http.begin(client, url);
 #if defined(ARDUINO_ARCH_ESP32)
@@ -886,8 +888,9 @@ static bool fetchLatestRelease(String& latestTag, String& assetUrl) {
   filter["assets"][0]["browser_download_url"] = true;
 
   JsonDocument doc;
+  CountdownTickingStream tickingStream(http.getStream());
   DeserializationError err =
-    deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filter));
+    deserializeJson(doc, tickingStream, DeserializationOption::Filter(filter));
   http.end();
   if (err) {
     Serial.printf("JSON parse failed: %s\n", err.c_str());
