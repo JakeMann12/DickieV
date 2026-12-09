@@ -10,11 +10,36 @@
 #include <time.h>
 #include "phrases.h"
 #include "animations.h"
+#include "wifi_debug.h"
 const char* HOST = "site.api.espn.com";
-const char* PATH = "/apis/site/v2/sports/basketball/mens-college-basketball/scoreboard?groups=50&limit=400&dates=";
-const char* TEAM = "DUKE";
-const unsigned long GAME_START_CHECK_INTERVAL_MS = 15UL * 1000UL;
-const unsigned long COUNTDOWN_TICK_MS = 1000UL;
+const char* LEAGUE_PATH = "/apis/site/v2/sports/basketball/mens-college-basketball";
+
+// The tracked team. espnId is the numeric ESPN team id (the number in the
+// team's espn.com URL); label is what the LCD shows (keep it <= 5 chars).
+struct Team {
+  const char* espnId;
+  const char* label;
+};
+static const Team MY_TEAM = {"150", "DUKE"};
+
+const unsigned long GAME_START_CHECK_INTERVAL_MS = 30UL * 1000UL;
+// Faster polling for crunch time: final 5 minutes of the 2nd half or any
+// overtime, with the margin within 15 points.
+const unsigned long CLOSE_GAME_CHECK_INTERVAL_MS = 5UL * 1000UL;
+const int CLOSE_GAME_CLOCK_SECS = 5 * 60;
+const int CLOSE_GAME_MARGIN = 15;
+// How often an upcoming game is re-validated (catches time changes).
+const unsigned long NEXT_GAME_RECHECK_INTERVAL_MS = 60UL * 60UL * 1000UL;
+// How often to look again when the team has no games left on the schedule.
+const unsigned long NO_GAME_RECHECK_INTERVAL_MS = 6UL * 60UL * 60UL * 1000UL;
+// A game this long past its start that ESPN can't return is dropped.
+const long STALE_GAME_SECS = 6L * 60L * 60L;
+// How often the countdown text is re-evaluated. The LCD is only rewritten when
+// the displayed text actually changes (i.e. once per second).
+const unsigned long COUNTDOWN_TICK_MS = 200UL;
+
+//Seeed XIAO ESP32‑C5	Likely under $10	Small and cheap. I haven't confirmed the current price.////
+//BW16 (Realtek RTL8720DN)	About $5–8 on AliExpress (from memory, not checked)	Cheapest, but its Arduino support and documentation are much weaker. OTA and HTTPS would take more work.
 
 // Firmware release number (GitHub release tag / run number — e.g. "24").
 const char* FIRMWARE_VERSION = "0";
@@ -25,24 +50,52 @@ const uint8_t BUTTON_PIN = D4;
 
 struct BootCache {
   uint32_t magic;
-  char lastDateKey[9];
+  char teamId[8];
   char lastConnectedSsid[32];
-  char lastGameStartIso[32];
+  char eventId[16];
+  char startIso[24];
+  char opponent[12];
 };
 
-static const uint32_t BOOT_CACHE_MAGIC = 0x44524456u;
-static String cachedGameStartIso;
+// Bump when BootCache's layout changes so stale EEPROM data is ignored.
+static const uint32_t BOOT_CACHE_MAGIC = 0x44524458u;
+
+// The game being tracked: the live/final game today, or else the next one.
+struct Game {
+  String eventId;   // empty = no game known
+  String startIso;  // e.g. "2026-11-26T00:00Z"
+  String state;     // ESPN state: "pre", "in", "post" ("" = unknown yet)
+  String opponent;  // e.g. "vs UNC" (home/neutral) or "@ UVA" (away)
+  String scoreLine; // e.g. "DUKE 45 UNC 39"
+  String detail;    // e.g. "14:44 - 2nd", "Final"
+  int period = 0;   // 1 = 1st half, 2 = 2nd half, 3+ = overtime
+  int clockSecs = -1;
+  int margin = -1;  // absolute point difference (-1 = unknown)
+};
+static Game g_game;
 static unsigned long lastGameStartCheckMs = 0;
+// millis() of the last successful next-game lookup (0 = never).
+static unsigned long lastNextGameCheckMs = 0;
 static unsigned long lastCountdownRefreshMs = 0;
 static unsigned long lastNoGameHypeMs = 0;
 static BootCache bootCache = {};
 
-// How often to cycle the hype animations when there's no Duke game today.
+// How often to cycle the hype animations when there's no game to show.
 const unsigned long NO_GAME_HYPE_INTERVAL_MS = 120UL * 1000UL;
 
-// Button debounce state.
-static unsigned long lastButtonCheckMs = 0;
-static bool lastButtonState = HIGH;
+// Button press latch. loop() is often blocked for seconds (ESPN fetch, hype
+// animations), so a falling-edge interrupt records the press until loop() can
+// handle it; otherwise short taps between polls are missed.
+const unsigned long BUTTON_DEBOUNCE_MS = 200UL;
+static volatile bool g_buttonPressed = false;
+static volatile unsigned long g_lastButtonEdgeMs = 0;
+
+IRAM_ATTR void onButtonFalling() {
+  unsigned long nowMs = millis();
+  if (nowMs - g_lastButtonEdgeMs < BUTTON_DEBOUNCE_MS) return;
+  g_lastButtonEdgeMs = nowMs;
+  g_buttonPressed = true;
+}
 
 // OTA update config.
 static unsigned long lastUpdateCheckMs = 0;
@@ -60,9 +113,16 @@ String safeLcdLine(const String& s) {
   return out;
 }
 
+// Text most recently written by showOnLcd(), so the countdown can rewrite just
+// the second row instead of clearing (and flickering) the whole display.
+static String g_lcdLine1;
+static String g_lcdLine2;
+
 void showOnLcd(const String& l1, const String& l2) {
   Serial.println(l1);
   Serial.println(l2);
+  g_lcdLine1 = l1;
+  g_lcdLine2 = l2;
   lcd.clear();
   lcd.setCursor(0, 0);
   lcd.print(safeLcdLine(l1));
@@ -86,24 +146,13 @@ static time_t parseIsoUtc(const String& iso) {
   return (time_t)(days * 86400L + h * 3600L + mi * 60L + s);
 }
 
-static String formatPstTime(const String& iso) {
-  time_t startUtc = parseIsoUtc(iso);
-  if (startUtc == 0) return "TBD";
-
-  time_t pstEpoch = startUtc - (8 * 3600L);
-  struct tm* pst = gmtime(&pstEpoch);
-  char buf[16];
-  snprintf(buf, sizeof(buf), "%02d:%02d PST", pst->tm_hour, pst->tm_min);
-  return String(buf);
-}
-
 static String formatCountdown(const String& iso) {
   time_t startUtc = parseIsoUtc(iso);
   if (startUtc == 0) return "T- --:--";
 
   time_t nowUtc = time(nullptr);
   long diff = startUtc - nowUtc;
-  if (diff < 0) return "LIVE";
+  if (diff < 0) return "Tip-off soon";
 
   long hours = diff / 3600;
   long minutes = (diff % 3600) / 60;
@@ -120,8 +169,24 @@ static long secondsUntil(const String& iso) {
 }
 
 static String makePstDateString();
-static String scanDukeGamesForDate(const String& dateKey, String& scoreLine1, String& scoreDetail, bool& foundLiveOrFinal);
-static String findNextDukeGame();
+
+// "vs UNC" / "@ UVA", with the ESPN abbreviation trimmed only as far as needed
+// for matchupLine() to fit on one 16-char LCD row.
+static String opponentLabel(const String& abbr, bool away) {
+  if (abbr.length() == 0) return "";
+  String prefix = away ? "@ " : "vs ";
+  int room = 16 - (int)strlen(MY_TEAM.label) - 1 - (int)prefix.length();
+  return prefix + abbr.substring(0, room > 0 ? room : 0);
+}
+
+static String matchupLine(const String& opponent) {
+  String team = MY_TEAM.label;
+  return opponent.length() > 0 ? team + " " + opponent : team + " game";
+}
+
+static String noGameLine() {
+  return String("No ") + MY_TEAM.label + " game";
+}
 
 static String makePstDateKeyFromUtc(time_t utcEpoch) {
   time_t pstEpoch = utcEpoch - (8 * 3600L);
@@ -150,15 +215,28 @@ static bool readBootCache() {
   EEPROM.begin(sizeof(BootCache));
   EEPROM.get(0, bootCache);
   EEPROM.end();
-  return bootCache.magic == BOOT_CACHE_MAGIC;
+  if (bootCache.magic != BOOT_CACHE_MAGIC) {
+    memset(&bootCache, 0, sizeof(bootCache));
+    return false;
+  }
+  bootCache.eventId[sizeof(bootCache.eventId) - 1] = '\0';
+  bootCache.startIso[sizeof(bootCache.startIso) - 1] = '\0';
+  bootCache.opponent[sizeof(bootCache.opponent) - 1] = '\0';
+  bootCache.teamId[sizeof(bootCache.teamId) - 1] = '\0';
+  bootCache.lastConnectedSsid[sizeof(bootCache.lastConnectedSsid) - 1] = '\0';
+  return true;
 }
 
-static void writeBootCache(const String& dateKey, const String& ssid, const String& gameStartIso) {
+// Persists the last WiFi network and the tracked game so a reboot can show
+// the countdown without waiting on ESPN.
+static void writeBootCache(const String& ssid) {
   memset(&bootCache, 0, sizeof(bootCache));
   bootCache.magic = BOOT_CACHE_MAGIC;
-  strlcpy(bootCache.lastDateKey, dateKey.c_str(), sizeof(bootCache.lastDateKey));
+  strlcpy(bootCache.teamId, MY_TEAM.espnId, sizeof(bootCache.teamId));
   strlcpy(bootCache.lastConnectedSsid, ssid.c_str(), sizeof(bootCache.lastConnectedSsid));
-  strlcpy(bootCache.lastGameStartIso, gameStartIso.c_str(), sizeof(bootCache.lastGameStartIso));
+  strlcpy(bootCache.eventId, g_game.eventId.c_str(), sizeof(bootCache.eventId));
+  strlcpy(bootCache.startIso, g_game.startIso.c_str(), sizeof(bootCache.startIso));
+  strlcpy(bootCache.opponent, g_game.opponent.c_str(), sizeof(bootCache.opponent));
   EEPROM.begin(sizeof(BootCache));
   EEPROM.put(0, bootCache);
   EEPROM.commit();
@@ -211,10 +289,26 @@ static unsigned long g_wifiStartMs = 0;
 static bool g_wifiActive = false;
 static bool g_wifiExhausted = false;
 
+static const unsigned long WIFI_ATTEMPT_TIMEOUT_MS = 10000UL;
+
+static const char* wifiStatusText(wl_status_t status) {
+  switch (status) {
+    case WL_IDLE_STATUS:     return "idle/no reply";
+    case WL_NO_SSID_AVAIL:   return "SSID not found";
+    case WL_CONNECT_FAILED:  return "connect failed";
+    case WL_WRONG_PASSWORD:  return "wrong password";
+    case WL_CONNECTION_LOST: return "conn lost";
+    case WL_DISCONNECTED:    return "disconnected";
+    case WL_CONNECTED:       return "connected";
+    default:                 return "unknown";
+  }
+}
+
 static void attemptWifiNetwork(size_t idx) {
   const WifiNetwork& network = wifiNetworks[g_wifiOrder[idx]];
   Serial.print("Trying: ");
   Serial.println(network.ssid);
+  wifiDebug::showAttempt(idx, g_wifiOrderCount, network.ssid, network.password);
   WiFi.disconnect();
   WiFi.mode(WIFI_STA);
   WiFi.begin(network.ssid, network.password);
@@ -264,12 +358,17 @@ static bool pollWifiConnect() {
     String connectedSsid = WiFi.SSID();
     Serial.print("Connected to ");
     Serial.println(connectedSsid);
-    writeBootCache(makePstDateString(), connectedSsid, cachedGameStartIso);
+    writeBootCache(connectedSsid);
     g_wifiActive = false;
     return true;
   }
 
-  if (millis() - g_wifiStartMs >= 10000UL) {
+  if (millis() - g_wifiStartMs >= WIFI_ATTEMPT_TIMEOUT_MS) {
+    wl_status_t status = WiFi.status();
+    const WifiNetwork& failed = wifiNetworks[g_wifiOrder[g_wifiIndex]];
+    Serial.printf("Failed: %s (status %d: %s)\n", failed.ssid.c_str(),
+                  static_cast<int>(status), wifiStatusText(status));
+    wifiDebug::showFailure(failed.ssid, status, wifiStatusText(status));
     if (++g_wifiIndex >= g_wifiOrderCount) {
       g_wifiActive = false;
       g_wifiExhausted = true;
@@ -281,197 +380,314 @@ static bool pollWifiConnect() {
   return false;
 }
 
-static void refreshCountdownDisplay() {
-  if (cachedGameStartIso.length() == 0) return;
-
-  String line1 = "DUKE @ " + formatPstTime(cachedGameStartIso);
-  String line2 = formatCountdown(cachedGameStartIso);
-
-  // The countdown ticks every second, so only rewrite the LCD when the text
-  // actually changes (e.g. the game start time was updated under the hood).
-  static String lastLine1;
-  static String lastLine2;
-  if (line1 == lastLine1 && line2 == lastLine2) return;
-  lastLine1 = line1;
-  lastLine2 = line2;
-
-  showOnLcd(line1, line2);
+static bool isUpcoming(const Game& g) {
+  return g.eventId.length() > 0 && g.state != "in" && g.state != "post";
 }
 
-void fetchScore() {
-  String todayKey = makePstDateString();
-  String scoreLine1, scoreDetail;
-  bool foundLiveOrFinal = false;
-  String upcomingIso = scanDukeGamesForDate(todayKey, scoreLine1, scoreDetail, foundLiveOrFinal);
+// Final 5 minutes of the 2nd half (or any OT) with a margin within 15.
+static bool isCloseLateGame(const Game& g) {
+  return g.state == "in" && g.period >= 2 && g.clockSecs >= 0 &&
+         g.clockSecs <= CLOSE_GAME_CLOCK_SECS && g.margin >= 0 &&
+         g.margin <= CLOSE_GAME_MARGIN;
+}
 
-  Serial.printf("requestDate=%s\n", todayKey.c_str());
+static void refreshCountdownDisplay() {
+  if (!isUpcoming(g_game)) return;
 
-  // An upcoming Duke game today takes priority over any cached future game.
-  if (upcomingIso.length() > 0) {
-    cachedGameStartIso = upcomingIso;
-    writeBootCache(todayKey, WiFi.SSID(), cachedGameStartIso);
-    long secs = secondsUntil(upcomingIso);
-    if (secs > 0 && secs <= 120) {
-      preGameHype(lcd);
-    }
-    String line1 = "DUKE @ " + formatPstTime(upcomingIso);
-    String line2 = formatCountdown(upcomingIso);
+  String line1 = matchupLine(g_game.opponent);
+  String line2 = formatCountdown(g_game.startIso);
+
+  if (line1 != g_lcdLine1) {
     showOnLcd(line1, line2);
     return;
   }
+  if (line2 == g_lcdLine2) return;
 
-  // A Duke game today that is live or final — show the score.
-  if (foundLiveOrFinal) {
-    writeBootCache(todayKey, WiFi.SSID(), "");
-    cachedGameStartIso = "";
-    showOnLcd(scoreLine1, scoreDetail);
-    return;
-  }
-
-  // No upcoming Duke game today. Keep a cached future game if its day has not
-  // passed yet; otherwise clear the stale cache and look ahead.
-  if (cachedGameStartIso.length() > 0) {
-    String cachedDateKey = makePstDateKeyFromUtc(parseIsoUtc(cachedGameStartIso));
-    if (cachedDateKey.length() > 0 && cachedDateKey < todayKey) {
-      cachedGameStartIso = "";  // game day passed; look ahead below
-    } else {
-      refreshCountdownDisplay();
-      return;
-    }
-  }
-
-  // Look ahead for the next Duke game (only when nothing is cached yet).
-  String nextIso = findNextDukeGame();
-  if (nextIso.length() > 0) {
-    cachedGameStartIso = nextIso;
-    writeBootCache(todayKey, WiFi.SSID(), cachedGameStartIso);
-    refreshCountdownDisplay();
-    return;
-  }
-
-  cachedGameStartIso = "";
-  writeBootCache(todayKey, WiFi.SSID(), "");
-  showOnLcd("No Duke game", String("today v") + String(FIRMWARE_VERSION));
+  // Only the countdown changed: overwrite row 2 in place (padded to clear any
+  // leftover characters) so the display ticks without flicker.
+  g_lcdLine2 = line2;
+  String padded = safeLcdLine(line2);
+  while (padded.length() < 16) padded += ' ';
+  lcd.setCursor(0, 1);
+  lcd.print(padded);
 }
 
+// Keeps the countdown ticking locally from the last known game start time.
+// Called from loop() and while an ESPN download is being parsed.
+static void tickCountdown() {
+  if (!isUpcoming(g_game)) return;
+  unsigned long nowMs = millis();
+  if (nowMs - lastCountdownRefreshMs < COUNTDOWN_TICK_MS) return;
+  lastCountdownRefreshMs = nowMs;
+  refreshCountdownDisplay();
+}
 
-static String scanDukeGamesForDate(const String& dateKey,
-                                   String& scoreLine1,
-                                   String& scoreDetail,
-                                   bool& foundLiveOrFinal) {
+static void showNoGame() {
+  showOnLcd(noGameLine(), String("today v") + String(FIRMWARE_VERSION));
+}
+
+static void showGame() {
+  if (g_game.eventId.length() == 0) {
+    showNoGame();
+  } else if (isUpcoming(g_game)) {
+    showOnLcd(matchupLine(g_game.opponent), formatCountdown(g_game.startIso));
+  } else {
+    showOnLcd(g_game.scoreLine, g_game.detail);
+  }
+}
+
+// Stream wrapper that keeps the countdown ticking while ArduinoJson reads an
+// HTTPS response, which can otherwise block loop() for seconds.
+class CountdownTickingStream : public Stream {
+ public:
+  explicit CountdownTickingStream(Stream& inner) : inner_(inner) {}
+  int available() override { return inner_.available(); }
+  int read() override {
+    tickCountdown();
+    return inner_.read();
+  }
+  int peek() override { return inner_.peek(); }
+  size_t readBytes(char* buffer, size_t length) override {
+    tickCountdown();
+    return inner_.readBytes(buffer, length);
+  }
+  size_t write(uint8_t) override { return 0; }
+
+ private:
+  Stream& inner_;
+};
+
+// ---------------------------------------------------------------------------
+// ESPN access. Every request is scoped to MY_TEAM (or one of its games):
+//   teams/{id}            ~16 KB  next not-yet-started game ("nextEvent")
+//   scoreboard/{eventId}  ~14 KB  live/final score + clock for one game
+//   teams/{id}/schedule  ~350 KB  whole season; only when nothing is known
+// ---------------------------------------------------------------------------
+
+// GETs an ESPN path and parses it through `filter`. Returns false on any
+// network, HTTP or JSON error.
+static bool fetchEspnJson(const String& path, JsonDocument& filter, JsonDocument& doc) {
   WiFiClientSecure client;
   client.setInsecure();
   client.setBufferSizes(1024, 512);
-
-  scoreLine1 = "";
-  scoreDetail = "";
-  foundLiveOrFinal = false;
+  // Default 1 s stream timeout aborts large responses on brief network stalls.
+  client.setTimeout(10000);
 
   if (!client.connect(HOST, 443)) {
-    Serial.println("Connect fail (scan)");
-    return "";
+    Serial.printf("Connect fail: %s\n", path.c_str());
+    return false;
   }
 
-  String requestPath = String(PATH) + dateKey;
-  client.print(String("GET ") + requestPath + " HTTP/1.0\r\nHost: " + HOST +
+  client.print(String("GET ") + LEAGUE_PATH + path + " HTTP/1.0\r\nHost: " + HOST +
                "\r\nConnection: close\r\n\r\n");
-  if (!client.find("\r\n\r\n")) {
-    Serial.println("Bad response (scan)");
+  String statusLine = client.readStringUntil('\n');
+  if (statusLine.indexOf(" 200") < 0 || !client.find("\r\n\r\n")) {
+    Serial.printf("Bad response for %s: %s\n", path.c_str(), statusLine.c_str());
     client.stop();
-    return "";
+    return false;
   }
 
-  JsonDocument filter;
-  JsonObject f = filter["events"][0].to<JsonObject>();
-  f["status"]["type"]["state"] = true;
-  f["status"]["type"]["shortDetail"] = true;
-  f["competitions"][0]["startDate"] = true;
-  JsonArray comps = f["competitions"][0]["competitors"].to<JsonArray>();
-  JsonObject comp0 = comps.add<JsonObject>();
-  comp0["score"] = true;
-  comp0["team"]["abbreviation"] = true;
-  JsonObject comp1 = comps.add<JsonObject>();
-  comp1["score"] = true;
-  comp1["team"]["abbreviation"] = true;
-
-  JsonDocument doc;
+  CountdownTickingStream tickingClient(client);
   DeserializationError err = deserializeJson(
     doc,
-    client,
+    tickingClient,
     DeserializationOption::Filter(filter),
     DeserializationOption::NestingLimit(32));
   client.stop();
   if (err) {
-    Serial.printf("JSON err (scan): %s\n", err.c_str());
-    return "";
+    Serial.printf("JSON err for %s: %s\n", path.c_str(), err.c_str());
+    return false;
+  }
+  return true;
+}
+
+// Fields of an ESPN event object that parseEvent() reads. The same shape is
+// used by teams/{id} nextEvent, teams/{id}/schedule events and scoreboard/{id}.
+static void addEventFilter(JsonObject f) {
+  f["id"] = true;
+  f["date"] = true;
+  JsonObject comp = f["competitions"][0].to<JsonObject>();
+  comp["neutralSite"] = true;
+  comp["status"]["type"]["state"] = true;
+  comp["status"]["type"]["shortDetail"] = true;
+  comp["status"]["period"] = true;
+  comp["status"]["clock"] = true;
+  JsonObject competitor = comp["competitors"][0].to<JsonObject>();
+  competitor["id"] = true;
+  competitor["homeAway"] = true;
+  competitor["score"] = true;
+  competitor["team"]["abbreviation"] = true;
+}
+
+static Game parseEvent(JsonObject ev) {
+  Game g;
+  g.eventId = ev["id"] | "";
+  g.startIso = ev["date"] | "";
+  JsonObject comp = ev["competitions"][0];
+  g.state = comp["status"]["type"]["state"] | "";
+  g.detail = comp["status"]["type"]["shortDetail"] | "";
+  g.period = comp["status"]["period"] | 0;
+  g.clockSecs = (int)(comp["status"]["clock"] | -1.0f);
+  bool neutral = comp["neutralSite"] | false;
+
+  bool away = false;
+  String oppAbbr = "?";
+  String myScore = "0";
+  String oppScore = "0";
+  for (JsonObject c : comp["competitors"].as<JsonArray>()) {
+    // scoreboard/{id} gives "45"; the schedule gives {"displayValue": "45"}.
+    JsonVariant s = c["score"];
+    String score = s.is<JsonObject>() ? String(s["displayValue"] | "0") : String(s | "0");
+    if (String(c["id"] | "") == MY_TEAM.espnId) {
+      away = String(c["homeAway"] | "") == "away";
+      myScore = score;
+    } else {
+      oppAbbr = c["team"]["abbreviation"] | "?";
+      oppScore = score;
+    }
   }
 
-  String upcomingIso = "";
+  g.opponent = opponentLabel(oppAbbr, away && !neutral);
+  g.margin = abs(myScore.toInt() - oppScore.toInt());
+  // "DUKE 45 UNC 39", trimming only the opponent abbreviation to fit 16 chars.
+  String mine = String(MY_TEAM.label) + " " + myScore + " ";
+  int room = 16 - (int)mine.length() - 1 - (int)oppScore.length();
+  g.scoreLine = mine + oppAbbr.substring(0, room > 1 ? room : 1) + " " + oppScore;
+  return g;
+}
 
+// Current status/score of one game.
+static bool fetchGame(const String& eventId, Game& out) {
+  JsonDocument filter;
+  addEventFilter(filter.to<JsonObject>());
+  JsonDocument doc;
+  // Unique query string skips ESPN's CDN cache, which can lag the game clock.
+  String path = String("/scoreboard/") + eventId + "?_=" + String((unsigned long)time(nullptr));
+  if (!fetchEspnJson(path, filter, doc)) return false;
+  Game g = parseEvent(doc.as<JsonObject>());
+  if (g.eventId.length() == 0) return false;
+  out = g;
+  return true;
+}
+
+// The team's next game that has not started. ESPN drops a game from nextEvent
+// once it tips off, so this can't be used to find a game in progress.
+// out.eventId is empty when no games remain.
+static bool fetchNextGame(Game& out) {
+  JsonDocument filter;
+  addEventFilter(filter["team"]["nextEvent"][0].to<JsonObject>());
+  JsonDocument doc;
+  if (!fetchEspnJson(String("/teams/") + MY_TEAM.espnId, filter, doc)) return false;
+  out = Game();
+  for (JsonObject ev : doc["team"]["nextEvent"].as<JsonArray>()) {
+    Game g = parseEvent(ev);
+    if (g.state == "pre") {
+      out = g;
+      break;
+    }
+  }
+  return true;
+}
+
+// Picks a game in progress, else one that finished today (PST), else the
+// next upcoming game. Used only when nothing is known (e.g. first boot).
+static bool fetchCurrentGameFromSchedule(Game& out) {
+  JsonDocument filter;
+  addEventFilter(filter["events"][0].to<JsonObject>());
+  JsonDocument doc;
+  if (!fetchEspnJson(String("/teams/") + MY_TEAM.espnId + "/schedule", filter, doc)) {
+    return false;
+  }
+
+  String todayKey = makePstDateString();
+  Game finishedToday, next;
+  time_t nextStart = 0;
   for (JsonObject ev : doc["events"].as<JsonArray>()) {
-    JsonArray evComps = ev["competitions"][0]["competitors"];
-    String gameStart = ev["competitions"][0]["startDate"] | "";
-
-    bool hasDuke = false;
-    for (JsonObject c : evComps) {
-      if (String(c["team"]["abbreviation"] | "") == TEAM) {
-        hasDuke = true;
-        break;
-      }
+    Game g = parseEvent(ev);
+    time_t start = parseIsoUtc(g.startIso);
+    if (g.state == "in") {
+      out = g;
+      return true;
     }
-    if (!hasDuke) {
-      continue;
+    if (g.state == "post" && makePstDateKeyFromUtc(start) == todayKey) {
+      finishedToday = g;
+    } else if (g.state == "pre" && start != 0 && (nextStart == 0 || start < nextStart)) {
+      next = g;
+      nextStart = start;
     }
+  }
+  out = finishedToday.eventId.length() > 0 ? finishedToday : next;
+  return true;
+}
 
-    String status = ev["status"]["type"]["state"] | "";
-    Serial.printf("dukeEvent date=%s state=%s start=%s\n", dateKey.c_str(), status.c_str(), gameStart.c_str());
+// Called every GAME_START_CHECK_INTERVAL_MS. Downloads only what the current
+// phase needs:
+//   upcoming game  -> nothing (countdown is local); teams/{id} hourly
+//   game started   -> scoreboard/{eventId} every call until it's final
+//   game final     -> nothing until the next PST day, then teams/{id}
+//   nothing known  -> teams/{id}/schedule
+void fetchScore() {
+  unsigned long nowMs = millis();
 
-    if (status == "pre" || status == "scheduled") {
-      if (upcomingIso.length() == 0) {
-        upcomingIso = gameStart;
-      }
-      continue;
+  if (g_game.eventId.length() == 0) {
+    if (lastNextGameCheckMs != 0 && nowMs - lastNextGameCheckMs < NO_GAME_RECHECK_INTERVAL_MS) {
+      return;
     }
+    Game found;
+    if (!fetchCurrentGameFromSchedule(found)) {
+      showNoGame();
+      return;
+    }
+    lastNextGameCheckMs = nowMs;
+    g_game = found;
+    writeBootCache(WiFi.SSID());
+  }
 
-    // Live or final Duke game today — capture score summary (first one).
-    if (!foundLiveOrFinal) {
-      foundLiveOrFinal = true;
-      String line1 = "";
-      for (JsonObject c : evComps) {
-        if (line1.length()) {
-          line1 += " ";
+  if (isUpcoming(g_game) && secondsUntil(g_game.startIso) > 0) {
+    if (lastNextGameCheckMs == 0 || nowMs - lastNextGameCheckMs >= NEXT_GAME_RECHECK_INTERVAL_MS) {
+      Game next;
+      if (fetchNextGame(next)) {
+        lastNextGameCheckMs = nowMs;
+        if (next.eventId.length() > 0 &&
+            (next.eventId != g_game.eventId || next.startIso != g_game.startIso)) {
+          g_game = next;
+          writeBootCache(WiFi.SSID());
         }
-        line1 += String(c["team"]["abbreviation"] | "?") + " " + String(c["score"] | "0");
       }
-      scoreLine1 = line1;
-      scoreDetail = ev["status"]["type"]["shortDetail"] | "";
+    }
+    long secs = secondsUntil(g_game.startIso);
+    if (secs > 0 && secs <= 120) {
+      preGameHype(lcd);
+    }
+  } else if (g_game.state != "post") {
+    // Start time reached (or state unknown after a reboot): poll this game.
+    Game latest;
+    if (fetchGame(g_game.eventId, latest)) {
+      g_game = latest;
+    } else if (secondsUntil(g_game.startIso) < -STALE_GAME_SECS) {
+      // Long past start and ESPN won't return it (event removed or id
+      // changed): forget it so the next call rediscovers from the schedule.
+      g_game = Game();
+      lastNextGameCheckMs = 0;
     }
   }
 
-  return upcomingIso;
-}
-
-static const int MAX_LOOKAHEAD_DAYS = 14;
-
-static String makePstDateKeyPlusDays(int daysOffset) {
-  time_t nowUtc = time(nullptr);
-  time_t target = nowUtc + (long)daysOffset * 86400L;
-  return makePstDateKeyFromUtc(target);
-}
-
-static String findNextDukeGame() {
-  for (int offset = 1; offset <= MAX_LOOKAHEAD_DAYS; ++offset) {
-    String dateKey = makePstDateKeyPlusDays(offset);
-    String scoreLine1, scoreDetail;
-    bool foundLiveOrFinal = false;
-    String upcomingIso = scanDukeGamesForDate(dateKey, scoreLine1, scoreDetail, foundLiveOrFinal);
-    if (upcomingIso.length() > 0) {
-      return upcomingIso;
+  if (g_game.state == "post" &&
+      makePstDateKeyFromUtc(parseIsoUtc(g_game.startIso)) < makePstDateString()) {
+    // Yesterday's final: move on to the next game.
+    Game next;
+    if (fetchNextGame(next)) {
+      lastNextGameCheckMs = nowMs;
+      g_game = next;
+      writeBootCache(WiFi.SSID());
     }
   }
-  return "";
-}
 
+  Serial.printf("game id=%s state=%s start=%s %s | %s\n", g_game.eventId.c_str(),
+                g_game.state.c_str(), g_game.startIso.c_str(), g_game.scoreLine.c_str(),
+                g_game.detail.c_str());
+  showGame();
+}
 
 
 // Very simple semver compare (handles tags like "v1.2.3").
@@ -515,6 +731,9 @@ static bool fetchLatestRelease(String& latestTag, String& assetUrl) {
   if (httpCode != HTTP_CODE_OK) {
     Serial.printf("GitHub API failed: %d\n", httpCode);
     http.end();
+    // 403 = GitHub rate limit (60/hr per IP); negative = network/TLS error.
+    showOnLcd("OTA: GitHub err", String(httpCode) + (httpCode == 403 ? " rate limit" : ""));
+    delay(3000);
     return false;
   }
 
@@ -530,6 +749,8 @@ static bool fetchLatestRelease(String& latestTag, String& assetUrl) {
   http.end();
   if (err) {
     Serial.printf("JSON parse failed: %s\n", err.c_str());
+    showOnLcd("OTA: JSON err", err.c_str());
+    delay(3000);
     return false;
   }
 
@@ -556,6 +777,8 @@ bool checkForUpdate() {
 
   if (latestTag.length() == 0 || assetUrl.length() == 0) {
     Serial.println("No release asset found");
+    showOnLcd("OTA: no release", "asset found");
+    delay(3000);
     return false;
   }
 
@@ -611,6 +834,7 @@ void setup() {
   Serial.printf("DickieV firmware %s\n", FIRMWARE_VERSION);
 
   pinMode(BUTTON_PIN, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(BUTTON_PIN), onButtonFalling, FALLING);
 
   int status = lcd.begin(16, 2);
   if (status) {
@@ -619,14 +843,27 @@ void setup() {
   initDunkSprites(lcd);
 
   readBootCache();
+  if (bootCache.magic == BOOT_CACHE_MAGIC && String(bootCache.teamId) == MY_TEAM.espnId &&
+      bootCache.eventId[0] != '\0') {
+    // Load before WiFi connects: pollWifiConnect() rewrites the cache from g_game.
+    g_game.eventId = bootCache.eventId;
+    g_game.startIso = bootCache.startIso;
+    g_game.opponent = bootCache.opponent;
+  }
   loadWifiNetworks();
 
+#if !WIFI_DEBUG_LCD
   flashDunkAnimation(lcd);
   flashThreeAnimation(lcd);
+#endif
 
   // Brief version splash so you can see which firmware is running.
   showOnLcd("DickieV", "v" + String(FIRMWARE_VERSION));
   delay(1000);
+
+  if (!wifiDebug::bootDiagnostics(wifiNetworks, wifiNetworkCount)) {
+    return;
+  }
 
   // Kick off the WiFi connection attempt in the background. The startup hype
   // animation keeps running on the LCD while pollWifiConnect() drives the
@@ -634,16 +871,28 @@ void setup() {
   beginWifiConnect();
   bool connected = false;
   if (g_wifiActive) {
+#if WIFI_DEBUG_LCD
+    // No overall deadline: every configured network gets a full attempt.
+    while (!connected && !g_wifiExhausted) {
+      delay(100);
+      connected = pollWifiConnect();
+    }
+#else
     unsigned long connectDeadline = millis() + 40000UL;
     while (!connected && !g_wifiExhausted && millis() < connectDeadline) {
       preGameHype(lcd);          // startup animation keeps displaying
       connected = pollWifiConnect();  // non-blocking; WiFi connects under the hood
     }
+#endif
   }
 
   if (connected) {
+#if WIFI_DEBUG_LCD
+    wifiDebug::showConnected();
+#else
     showOnLcd("WiFi connected", WiFi.localIP().toString());
     delay(1000);
+#endif
   }
 
   if (!connected) {
@@ -656,6 +905,7 @@ void setup() {
   while (time(nullptr) < 1700000000 && millis() - ntpStart < 20000) {
     delay(250);
   }
+  wifiDebug::showNtpResult();
 
   // Always scrape ESPN on boot so a mid-game power-on shows the live/final
   // score rather than a stale countdown from the EEPROM boot cache. The boot
@@ -667,47 +917,42 @@ void setup() {
 void loop() {
   unsigned long nowMs = millis();
 
-  // Debounced button read on D4 (INPUT_PULLUP, button to GND -> pressed = LOW).
-  if (nowMs - lastButtonCheckMs >= 50UL) {
-    lastButtonCheckMs = nowMs;
-    bool buttonState = digitalRead(BUTTON_PIN);
-    if (buttonState == LOW && lastButtonState == HIGH) {
-      // Button only does something when we're connected to WiFi.
-      if (WiFi.status() == WL_CONNECTED) {
-        showOnLcd("Check update", "now...");
-        delay(600);  // let the user see the button press registered
-        checkForUpdate();
-      } else {
-        showOnLcd("WiFi not", "connected");
-        delay(1200);
-      }
+  // Button on D4 (INPUT_PULLUP, button to GND) latched by onButtonFalling().
+  if (g_buttonPressed) {
+    // Button only does something when we're connected to WiFi.
+    if (WiFi.status() == WL_CONNECTED) {
+      showOnLcd("Check update", "now...");
+      delay(600);  // let the user see the button press registered
+      checkForUpdate();
+    } else {
+      showOnLcd("WiFi not", "connected");
+      delay(1200);
     }
-    lastButtonState = buttonState;
+    // Drop any presses made while the check was running.
+    g_buttonPressed = false;
   }
 
   if (WiFi.status() == WL_CONNECTED) {
+    unsigned long checkIntervalMs = isCloseLateGame(g_game) ? CLOSE_GAME_CHECK_INTERVAL_MS
+                                                            : GAME_START_CHECK_INTERVAL_MS;
     if (lastGameStartCheckMs == 0 ||
-        nowMs - lastGameStartCheckMs >= GAME_START_CHECK_INTERVAL_MS) {
+        nowMs - lastGameStartCheckMs >= checkIntervalMs) {
       lastGameStartCheckMs = nowMs;
       fetchScore();
     }
 
-    if (cachedGameStartIso.length() > 0 &&
-        nowMs - lastCountdownRefreshMs >= COUNTDOWN_TICK_MS) {
-      lastCountdownRefreshMs = nowMs;
-      refreshCountdownDisplay();
-    }
+    tickCountdown();
 
-    // When there's no Duke game today, cycle through all three hype
+    // When there's no game to show, cycle through all three hype
     // animations (DUKE -> DDMF -> GTHC) every 120 seconds, then restore
-    // the "No Duke game" message.
-    if (cachedGameStartIso.length() == 0 &&
+    // the "No game" message.
+    if (g_game.eventId.length() == 0 &&
         nowMs - lastNoGameHypeMs >= NO_GAME_HYPE_INTERVAL_MS) {
       lastNoGameHypeMs = nowMs;
       preGameHype(lcd);
       preGameHype(lcd);
       preGameHype(lcd);
-      showOnLcd("No Duke game", String("today v") + String(FIRMWARE_VERSION));
+      showNoGame();
     }
 
     // Periodic OTA update check (hourly).
