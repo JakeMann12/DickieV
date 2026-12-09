@@ -55,10 +55,12 @@ struct BootCache {
   char eventId[16];
   char startIso[24];
   char opponent[12];
+  int myRank;
+  int opponentRank;
 };
 
 // Bump when BootCache's layout changes so stale EEPROM data is ignored.
-static const uint32_t BOOT_CACHE_MAGIC = 0x44524458u;
+static const uint32_t BOOT_CACHE_MAGIC = 0x44524459u;
 
 // The game being tracked: the live/final game today, or else the next one.
 struct Game {
@@ -68,6 +70,8 @@ struct Game {
   String opponent;  // e.g. "vs UNC" (home/neutral) or "@ UVA" (away)
   String scoreLine; // e.g. "DUKE 45 UNC 39"
   String detail;    // e.g. "14:44 - 2nd", "Final"
+  int myRank = 0;
+  int opponentRank = 0;
   int period = 0;   // 1 = 1st half, 2 = 2nd half, 3+ = overtime
   int clockSecs = -1;
   int margin = -1;  // absolute point difference (-1 = unknown)
@@ -181,15 +185,32 @@ static String makePstDateString();
 
 // "vs UNC" / "@ UVA", with the ESPN abbreviation trimmed only as far as needed
 // for matchupLine() to fit on one 16-char LCD row.
-static String opponentLabel(const String& abbr, bool away) {
+static String rankedTeamLabel(const String& label, int rank) {
+  return rank >= 1 && rank <= 25 ? String(rank) + " " + label : label;
+}
+
+static String opponentLabel(const String& abbr, bool away, int myRank, int opponentRank) {
   if (abbr.length() == 0) return "";
   String prefix = away ? "@ " : "vs ";
-  int room = 16 - (int)strlen(MY_TEAM.label) - 1 - (int)prefix.length();
-  return prefix + abbr.substring(0, room > 0 ? room : 0);
+  int room = 16 - (int)rankedTeamLabel(MY_TEAM.label, myRank).length()
+             - 1 - (int)prefix.length();
+  String opponent = abbr;
+  if (opponentRank >= 1 && opponentRank <= 25) {
+    String rankPrefix = String(opponentRank) + " ";
+    room -= rankPrefix.length();
+    String opponentAbbr = opponent;
+    if ((int)opponentAbbr.length() > room && room > 0) {
+      opponentAbbr = opponentAbbr.substring(0, room);
+    }
+    opponent = rankPrefix + opponentAbbr;
+  } else if ((int)opponent.length() > room && room > 0) {
+    opponent = opponent.substring(0, room);
+  }
+  return prefix + opponent;
 }
 
 static String matchupLine(const String& opponent) {
-  String team = MY_TEAM.label;
+  String team = rankedTeamLabel(MY_TEAM.label, g_game.myRank);
   return opponent.length() > 0 ? team + " " + opponent : team + " game";
 }
 
@@ -246,6 +267,8 @@ static void writeBootCache(const String& ssid) {
   strlcpy(bootCache.eventId, g_game.eventId.c_str(), sizeof(bootCache.eventId));
   strlcpy(bootCache.startIso, g_game.startIso.c_str(), sizeof(bootCache.startIso));
   strlcpy(bootCache.opponent, g_game.opponent.c_str(), sizeof(bootCache.opponent));
+  bootCache.myRank = g_game.myRank;
+  bootCache.opponentRank = g_game.opponentRank;
   EEPROM.begin(sizeof(BootCache));
   EEPROM.put(0, bootCache);
   EEPROM.commit();
@@ -526,6 +549,7 @@ static void addEventFilter(JsonObject f) {
   competitor["homeAway"] = true;
   competitor["score"] = true;
   competitor["team"]["abbreviation"] = true;
+  competitor["curatedRank"]["current"] = true;
 }
 
 static Game parseEvent(JsonObject ev) {
@@ -543,20 +567,28 @@ static Game parseEvent(JsonObject ev) {
   String oppAbbr = "?";
   String myScore = "0";
   String oppScore = "0";
+  int myRank = 0;
+  int opponentRank = 0;
   for (JsonObject c : comp["competitors"].as<JsonArray>()) {
     // scoreboard/{id} gives "45"; the schedule gives {"displayValue": "45"}.
     JsonVariant s = c["score"];
     String score = s.is<JsonObject>() ? String(s["displayValue"] | "0") : String(s | "0");
+    int rank = c["curatedRank"]["current"] | 99;
+    if (rank < 1 || rank > 25) rank = 0;
     if (String(c["id"] | "") == MY_TEAM.espnId) {
       away = String(c["homeAway"] | "") == "away";
       myScore = score;
+      myRank = rank;
     } else {
       oppAbbr = c["team"]["abbreviation"] | "?";
       oppScore = score;
+      opponentRank = rank;
     }
   }
 
-  g.opponent = opponentLabel(oppAbbr, away && !neutral);
+  g.myRank = myRank;
+  g.opponentRank = opponentRank;
+  g.opponent = opponentLabel(oppAbbr, away && !neutral, myRank, opponentRank);
   g.margin = abs(myScore.toInt() - oppScore.toInt());
   // "DUKE 45 UNC 39", trimming only the opponent abbreviation to fit 16 chars.
   String mine = String(MY_TEAM.label) + " " + myScore + " ";
@@ -858,6 +890,8 @@ void setup() {
     g_game.eventId = bootCache.eventId;
     g_game.startIso = bootCache.startIso;
     g_game.opponent = bootCache.opponent;
+    g_game.myRank = bootCache.myRank;
+    g_game.opponentRank = bootCache.opponentRank;
   }
   loadWifiNetworks();
 
