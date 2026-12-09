@@ -67,7 +67,7 @@ Line numbers are approximate. Search for the name instead of trusting the number
 |---|---|---|
 | Settings block | 14-95 | `MY_TEAM`, ESPN `HOST`/`LEAGUE_PATH`, timing intervals, `FIRMWARE_VERSION`, `BUTTON_PIN`, GitHub owner/repo, `lcd` pins |
 | `showOnLcd(l1, l2)` | 121 | Clears the LCD and prints two lines. Each line is cut to 16 chars. |
-| `parseIsoUtc` / `formatCountdown` | 133 / 149 | ISO time to `time_t`; builds `T-HH:MM:SS` (`Tip-off soon` once start time passes) |
+| `parseIsoUtc` / `formatCountdown` | 133 / 149 | ISO time to `time_t`; builds `T-HH:MM:SS` or `T-Xd HH:MM:SS` for 24+ hour countdowns (`Tip-off soon` once start time passes) |
 | `readBootCache` / `writeBootCache` | 214 / 232 | Saves the tracked game (event id, start, opponent) and last SSID to EEPROM. `setup()` loads it into `g_game` before WiFi connects so a reboot shows it before ESPN answers. |
 | `loadWifiNetworks` | 257 | Reads WiFi networks baked in at build time |
 | `beginWifiConnect` / `pollWifiConnect` | 318 / 352 | Non-blocking WiFi connect that tries each network in turn |

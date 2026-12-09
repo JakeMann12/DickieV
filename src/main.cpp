@@ -154,10 +154,19 @@ static String formatCountdown(const String& iso) {
   long diff = startUtc - nowUtc;
   if (diff < 0) return "Tip-off soon";
 
-  long hours = diff / 3600;
-  long minutes = (diff % 3600) / 60;
-  long seconds = diff % 60;
-  char buf[16];
+  char buf[24];
+  if (diff >= 24L * 3600L) {
+    long days = diff / (24L * 3600L);
+    long hours = (diff % (24L * 3600L)) / 3600L;
+    long minutes = (diff % 3600L) / 60L;
+    long seconds = diff % 60L;
+    snprintf(buf, sizeof(buf), "T-%ldd %02ld:%02ld:%02ld",
+             days, hours, minutes, seconds);
+    return String(buf);
+  }
+  long hours = diff / 3600L;
+  long minutes = (diff % 3600L) / 60L;
+  long seconds = diff % 60L;
   snprintf(buf, sizeof(buf), "T-%02ld:%02ld:%02ld", hours, minutes, seconds);
   return String(buf);
 }
