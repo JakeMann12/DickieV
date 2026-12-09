@@ -4,7 +4,7 @@ Read this whole file before you change anything. It is short on purpose.
 
 ## 1. What this project is
 
-DickieV is firmware for an ESP8266 (ESP-12E) board with a 16x2 LCD.
+DickieV is firmware for an ESP8266 (ESP-12E) or Seeed XIAO ESP32-C5 board with a 16x2 LCD.
 It pulls one team's men's basketball games (Duke by default, set by `MY_TEAM`) from the ESPN API over WiFi and shows:
 - a live score during a game
 - a ticking countdown (`T-HH:MM:SS`) before a game
@@ -70,7 +70,7 @@ Line numbers are approximate. Search for the name instead of trusting the number
 | `parseIsoUtc` / `formatCountdown` | 133 / 149 | ISO time to `time_t`; builds `T-HH:MM:SS` or `T-Xd HH:MM:SS` for 24+ hour countdowns (`Tip-off soon` once start time passes) |
 | `readBootCache` / `writeBootCache` | 214 / 232 | Saves the tracked game (event id, start, opponent) and last SSID to EEPROM. `setup()` loads it into `g_game` before WiFi connects so a reboot shows it before ESPN answers. |
 | `loadWifiNetworks` | 257 | Reads WiFi networks baked in at build time |
-| `beginWifiConnect` / `pollWifiConnect` | 318 / 352 | Non-blocking WiFi connect that tries each network in turn |
+| `beginWifiConnect` / `pollWifiConnect` | 318 / 352 | Non-blocking WiFi connect; on C5 tries 2.4/5 GHz and remembers the successful band |
 | `isUpcoming` / `isCloseLateGame` | 383 / 388 | Game-phase checks used for display and poll rate |
 | `refreshCountdownDisplay` / `tickCountdown` | 394 / 417 | Redraws the countdown only when the text changes (no flicker) |
 | `showGame` / `showNoGame` | 429 / 425 | Draws `g_game` (countdown, or score + clock/Final) |
@@ -95,14 +95,16 @@ Line numbers are approximate. Search for the name instead of trusting the number
 | `NO_GAME_HYPE_INTERVAL_MS` | `120UL * 1000UL` | Hype animation cycle when there is no game |
 | `UPDATE_CHECK_INTERVAL_MS` | `60UL * 60UL * 1000UL` | OTA check, once an hour |
 | `WIFI_DEBUG_LCD` | `0` | Lives in `include/wifi_debug.h`. Set to `1` (or add `build_flags = -DWIFI_DEBUG_LCD=1`) to show WiFi debug info on the LCD. Set it back to `0` before committing. |
-| `BUTTON_PIN` | `D4` | Button to GND, `INPUT_PULLUP`, LOW = pressed |
+| `BUTTON_PIN` | `D4` | Button to GND, `INPUT_PULLUP`, LOW = pressed (GPIO2 on ESP8266, GPIO23 on XIAO C5) |
 
 If you change a value here, update this table too.
 
 ## 6. Hardware and runtime facts
 
-- LCD: 16 columns x 2 rows, `hd44780_pinIO lcd(D1, D2, D5, D6, D7, D0)`. **Any text longer than 16 chars is cut off.** Check string lengths.
+- LCD: 16 columns x 2 rows. ESP8266 uses `hd44780_pinIO lcd(D1, D2, D5, D6, D7, D0)`; XIAO C5 uses matching header labels with its own GPIO mapping. **Any text longer than 16 chars is cut off.** Check string lengths.
 - The ESP8266 has very little RAM (~40 KB free). Avoid large `String` concatenations, big buffers, and large `JsonDocument`s. Use ArduinoJson filters, as the existing code does.
+- The XIAO ESP32-C5 supports 2.4 GHz and 5 GHz Wi-Fi. On first connection, firmware tries 2.4 GHz and then 5 GHz; it caches the successful band for the last connected SSID.
+- LCD and button wiring uses the same XIAO D-labels as the ESP8266 wiring, but the XIAO ESP32-C5 maps those labels to different GPIOs: LCD RS D1/GPIO0, EN D2/GPIO25, data D5/GPIO24, D6/GPIO11, D7/GPIO12, D0/GPIO1; button D4/GPIO23. Use 3.3 V logic with the XIAO.
 - Never block `loop()` for a long time. Use `millis()` timers like the existing code. Do not add long `delay()` calls.
 - Times from ESPN are UTC. They are shown in Pacific time (see `makePstDateKeyFromUtc`).
 - Libraries: ArduinoJson **v7** (use `JsonDocument`, not `StaticJsonDocument`/`DynamicJsonDocument`), hd44780.
@@ -112,7 +114,7 @@ If you change a value here, update this table too.
 - On every push to `main`, the GitHub Action `.github/workflows/buildversion.yml`:
   1. sets `FIRMWARE_VERSION` in `src/main.cpp` to the run number (for example `"24"`)
   2. builds the firmware
-  3. creates the GitHub release `v24` with `firmware.bin` attached
+  3. creates the GitHub release `v24` with ESP8266 `firmware.bin` and XIAO C5 `firmware-esp32-c5.bin` attached
 - Devices compare the release tag against their own `FIRMWARE_VERSION` and update when the tag is higher.
 - In the repo, `FIRMWARE_VERSION` stays `"0"`. **Do not edit it, and do not create git tags.**
 

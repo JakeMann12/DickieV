@@ -1,8 +1,14 @@
 #include <Arduino.h>
+#if defined(ARDUINO_ARCH_ESP32)
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <HTTPUpdate.h>
+#else
 #include <ESP8266WiFi.h>
-#include <WiFiClientSecure.h>
 #include <ESP8266HTTPClient.h>
 #include <ESP8266httpUpdate.h>
+#endif
+#include <WiFiClientSecure.h>
 #include <EEPROM.h>
 #include <ArduinoJson.h>
 #include <hd44780.h>
@@ -44,14 +50,30 @@ const unsigned long COUNTDOWN_TICK_MS = 200UL;
 // Firmware release number (GitHub release tag / run number — e.g. "24").
 const char* FIRMWARE_VERSION = "0";
 
-// Button wired from D4 to GND. Uses the internal pullup so the pin reads
-// HIGH when open and LOW when the button is pressed.
+// Button is wired from the board's D4 pin to GND.
+#if defined(ARDUINO_ARCH_ESP32)
+const uint8_t BUTTON_PIN = 23;  // XIAO ESP32-C5 D4
+static const uint8_t LCD_RS_PIN = 0;   // XIAO D1
+static const uint8_t LCD_EN_PIN = 25;  // XIAO D2
+static const uint8_t LCD_D4_PIN = 24;  // XIAO D5
+static const uint8_t LCD_D5_PIN = 11;  // XIAO D6
+static const uint8_t LCD_D6_PIN = 12;  // XIAO D7
+static const uint8_t LCD_D7_PIN = 1;   // XIAO D0
+#else
 const uint8_t BUTTON_PIN = D4;
+static const uint8_t LCD_RS_PIN = D1;
+static const uint8_t LCD_EN_PIN = D2;
+static const uint8_t LCD_D4_PIN = D5;
+static const uint8_t LCD_D5_PIN = D6;
+static const uint8_t LCD_D6_PIN = D7;
+static const uint8_t LCD_D7_PIN = D0;
+#endif
 
 struct BootCache {
   uint32_t magic;
   char teamId[8];
   char lastConnectedSsid[32];
+  uint8_t lastConnectedBand;
   char eventId[16];
   char startIso[24];
   char opponent[12];
@@ -60,7 +82,10 @@ struct BootCache {
 };
 
 // Bump when BootCache's layout changes so stale EEPROM data is ignored.
-static const uint32_t BOOT_CACHE_MAGIC = 0x44524459u;
+static const uint32_t BOOT_CACHE_MAGIC = 0x4452445Au;
+static const uint8_t WIFI_BAND_24_GHZ = 0;
+static const uint8_t WIFI_BAND_5_GHZ = 1;
+static const uint8_t WIFI_BAND_UNKNOWN = 0xFF;
 
 // The game being tracked: the live/final game today, or else the next one.
 struct Game {
@@ -107,7 +132,7 @@ const unsigned long UPDATE_CHECK_INTERVAL_MS = 60UL * 60UL * 1000UL; // hourly c
 const String githubOwner = "JakeMann12";
 const String githubRepo = "DickieV";
 
-hd44780_pinIO lcd(D1, D2, D5, D6, D7, D0);
+hd44780_pinIO lcd(LCD_RS_PIN, LCD_EN_PIN, LCD_D4_PIN, LCD_D5_PIN, LCD_D6_PIN, LCD_D7_PIN);
 
 String safeLcdLine(const String& s) {
   String out = s;
@@ -247,6 +272,7 @@ static bool readBootCache() {
   EEPROM.end();
   if (bootCache.magic != BOOT_CACHE_MAGIC) {
     memset(&bootCache, 0, sizeof(bootCache));
+    bootCache.lastConnectedBand = WIFI_BAND_UNKNOWN;
     return false;
   }
   bootCache.eventId[sizeof(bootCache.eventId) - 1] = '\0';
@@ -254,16 +280,22 @@ static bool readBootCache() {
   bootCache.opponent[sizeof(bootCache.opponent) - 1] = '\0';
   bootCache.teamId[sizeof(bootCache.teamId) - 1] = '\0';
   bootCache.lastConnectedSsid[sizeof(bootCache.lastConnectedSsid) - 1] = '\0';
+  if (bootCache.lastConnectedBand != WIFI_BAND_24_GHZ &&
+      bootCache.lastConnectedBand != WIFI_BAND_5_GHZ) {
+    bootCache.lastConnectedBand = WIFI_BAND_UNKNOWN;
+  }
   return true;
 }
 
 // Persists the last WiFi network and the tracked game so a reboot can show
 // the countdown without waiting on ESPN.
-static void writeBootCache(const String& ssid) {
+static void writeBootCache(const String& ssid, uint8_t band = WIFI_BAND_UNKNOWN) {
+  const uint8_t previousBand = bootCache.lastConnectedBand;
   memset(&bootCache, 0, sizeof(bootCache));
   bootCache.magic = BOOT_CACHE_MAGIC;
   strlcpy(bootCache.teamId, MY_TEAM.espnId, sizeof(bootCache.teamId));
   strlcpy(bootCache.lastConnectedSsid, ssid.c_str(), sizeof(bootCache.lastConnectedSsid));
+  bootCache.lastConnectedBand = band == WIFI_BAND_UNKNOWN ? previousBand : band;
   strlcpy(bootCache.eventId, g_game.eventId.c_str(), sizeof(bootCache.eventId));
   strlcpy(bootCache.startIso, g_game.startIso.c_str(), sizeof(bootCache.startIso));
   strlcpy(bootCache.opponent, g_game.opponent.c_str(), sizeof(bootCache.opponent));
@@ -317,18 +349,28 @@ static void loadWifiNetworks() {
 static size_t g_wifiOrder[MAX_WIFI_NETWORKS];
 static size_t g_wifiOrderCount = 0;
 static size_t g_wifiIndex = 0;
+static size_t g_wifiBandIndex = 0;
 static unsigned long g_wifiStartMs = 0;
 static bool g_wifiActive = false;
 static bool g_wifiExhausted = false;
 
 static const unsigned long WIFI_ATTEMPT_TIMEOUT_MS = 10000UL;
+#if defined(ARDUINO_ARCH_ESP32)
+static const size_t WIFI_BAND_ATTEMPTS = 2;
+static uint8_t g_wifiCurrentBand = WIFI_BAND_24_GHZ;
+#else
+static const size_t WIFI_BAND_ATTEMPTS = 1;
+static const uint8_t g_wifiCurrentBand = WIFI_BAND_UNKNOWN;
+#endif
 
 static const char* wifiStatusText(wl_status_t status) {
   switch (status) {
     case WL_IDLE_STATUS:     return "idle/no reply";
     case WL_NO_SSID_AVAIL:   return "SSID not found";
     case WL_CONNECT_FAILED:  return "connect failed";
+#if !defined(ARDUINO_ARCH_ESP32)
     case WL_WRONG_PASSWORD:  return "wrong password";
+#endif
     case WL_CONNECTION_LOST: return "conn lost";
     case WL_DISCONNECTED:    return "disconnected";
     case WL_CONNECTED:       return "connected";
@@ -340,10 +382,32 @@ static void attemptWifiNetwork(size_t idx) {
   const WifiNetwork& network = wifiNetworks[g_wifiOrder[idx]];
   Serial.print("Trying: ");
   Serial.println(network.ssid);
-  wifiDebug::showAttempt(idx, g_wifiOrderCount, network.ssid, network.password);
+  const size_t attemptIndex = idx * WIFI_BAND_ATTEMPTS + g_wifiBandIndex;
+  wifiDebug::showAttempt(attemptIndex, g_wifiOrderCount * WIFI_BAND_ATTEMPTS,
+                         network.ssid, network.password);
   WiFi.disconnect();
   WiFi.mode(WIFI_STA);
-  WiFi.begin(network.ssid, network.password);
+#if defined(ARDUINO_ARCH_ESP32)
+  uint8_t firstBand = WIFI_BAND_24_GHZ;
+  if (network.ssid == String(bootCache.lastConnectedSsid) &&
+      (bootCache.lastConnectedBand == WIFI_BAND_24_GHZ ||
+       bootCache.lastConnectedBand == WIFI_BAND_5_GHZ)) {
+    firstBand = bootCache.lastConnectedBand;
+  }
+  g_wifiCurrentBand = g_wifiBandIndex == 0
+                        ? firstBand
+                        : (firstBand == WIFI_BAND_24_GHZ ? WIFI_BAND_5_GHZ : WIFI_BAND_24_GHZ);
+  const wifi_band_mode_t bandMode = g_wifiCurrentBand == WIFI_BAND_24_GHZ
+                                      ? WIFI_BAND_MODE_2G_ONLY
+                                      : WIFI_BAND_MODE_5G_ONLY;
+  if (!WiFi.setBandMode(bandMode)) {
+    Serial.printf("Failed to select WiFi band %s\n",
+                  g_wifiCurrentBand == WIFI_BAND_24_GHZ ? "2.4 GHz" : "5 GHz");
+  }
+  Serial.printf("Trying %s band\n",
+                g_wifiCurrentBand == WIFI_BAND_24_GHZ ? "2.4 GHz" : "5 GHz");
+#endif
+  WiFi.begin(network.ssid.c_str(), network.password.c_str());
   g_wifiStartMs = millis();
 }
 
@@ -376,6 +440,7 @@ static void beginWifiConnect() {
   }
 
   g_wifiIndex = 0;
+  g_wifiBandIndex = 0;
   g_wifiActive = true;
   attemptWifiNetwork(g_wifiIndex);
 }
@@ -390,7 +455,7 @@ static bool pollWifiConnect() {
     String connectedSsid = WiFi.SSID();
     Serial.print("Connected to ");
     Serial.println(connectedSsid);
-    writeBootCache(connectedSsid);
+    writeBootCache(connectedSsid, g_wifiCurrentBand);
     g_wifiActive = false;
     return true;
   }
@@ -401,12 +466,16 @@ static bool pollWifiConnect() {
     Serial.printf("Failed: %s (status %d: %s)\n", failed.ssid.c_str(),
                   static_cast<int>(status), wifiStatusText(status));
     wifiDebug::showFailure(failed.ssid, status, wifiStatusText(status));
-    if (++g_wifiIndex >= g_wifiOrderCount) {
+    if (++g_wifiBandIndex < WIFI_BAND_ATTEMPTS) {
+      attemptWifiNetwork(g_wifiIndex);
+    } else if (++g_wifiIndex >= g_wifiOrderCount) {
       g_wifiActive = false;
       g_wifiExhausted = true;
       return false;
+    } else {
+      g_wifiBandIndex = 0;
+      attemptWifiNetwork(g_wifiIndex);
     }
-    attemptWifiNetwork(g_wifiIndex);
   }
 
   return false;
@@ -472,21 +541,39 @@ static void showGame() {
 // HTTPS response, which can otherwise block loop() for seconds.
 class CountdownTickingStream : public Stream {
  public:
-  explicit CountdownTickingStream(Stream& inner) : inner_(inner) {}
+  explicit CountdownTickingStream(WiFiClientSecure& inner) : inner_(inner) {}
   int available() override { return inner_.available(); }
   int read() override {
-    tickCountdown();
-    return inner_.read();
+    char value;
+    return readBytes(&value, 1) == 1 ? static_cast<uint8_t>(value) : -1;
   }
   int peek() override { return inner_.peek(); }
   size_t readBytes(char* buffer, size_t length) override {
-    tickCountdown();
-    return inner_.readBytes(buffer, length);
+    size_t count = 0;
+    unsigned long lastByteMs = millis();
+    const unsigned long timeoutMs = inner_.getTimeout();
+    while (count < length) {
+      if (inner_.available() > 0) {
+        int value = inner_.read();
+        if (value >= 0) {
+          buffer[count++] = static_cast<char>(value);
+          lastByteMs = millis();
+          tickCountdown();
+          continue;
+        }
+      }
+      if (!inner_.connected() || millis() - lastByteMs >= timeoutMs) {
+        break;
+      }
+      tickCountdown();
+      delay(1);
+    }
+    return count;
   }
   size_t write(uint8_t) override { return 0; }
 
  private:
-  Stream& inner_;
+  WiFiClientSecure& inner_;
 };
 
 // ---------------------------------------------------------------------------
@@ -501,7 +588,9 @@ class CountdownTickingStream : public Stream {
 static bool fetchEspnJson(const String& path, JsonDocument& filter, JsonDocument& doc) {
   WiFiClientSecure client;
   client.setInsecure();
+#if !defined(ARDUINO_ARCH_ESP32)
   client.setBufferSizes(1024, 512);
+#endif
   // Default 1 s stream timeout aborts large responses on brief network stalls.
   client.setTimeout(10000);
 
@@ -569,7 +658,8 @@ static Game parseEvent(JsonObject ev) {
   String oppScore = "0";
   int myRank = 0;
   int opponentRank = 0;
-  for (JsonObject c : comp["competitors"].as<JsonArray>()) {
+  JsonArray competitors = comp["competitors"].as<JsonArray>();
+  for (JsonObject c : competitors) {
     // scoreboard/{id} gives "45"; the schedule gives {"displayValue": "45"}.
     JsonVariant s = c["score"];
     String score = s.is<JsonObject>() ? String(s["displayValue"] | "0") : String(s | "0");
@@ -620,7 +710,8 @@ static bool fetchNextGame(Game& out) {
   JsonDocument doc;
   if (!fetchEspnJson(String("/teams/") + MY_TEAM.espnId, filter, doc)) return false;
   out = Game();
-  for (JsonObject ev : doc["team"]["nextEvent"].as<JsonArray>()) {
+  JsonArray nextEvents = doc["team"]["nextEvent"].as<JsonArray>();
+  for (JsonObject ev : nextEvents) {
     Game g = parseEvent(ev);
     if (g.state == "pre") {
       out = g;
@@ -676,7 +767,7 @@ void fetchScore() {
     }
     Game found;
     if (!fetchCurrentGameFromSchedule(found)) {
-      showNoGame();
+      showOnLcd("Schedule error", "retrying...");
       return;
     }
     lastNextGameCheckMs = nowMs;
@@ -749,13 +840,18 @@ bool isNewerVersion(String newTag, String currentTag) {
 }
 
 static void logHeap(const char* label) {
+#if defined(ARDUINO_ARCH_ESP32)
+  Serial.printf("[heap] %s: free=%lu\n", label,
+                static_cast<unsigned long>(ESP.getFreeHeap()));
+#else
   Serial.printf("[heap] %s: free=%u maxBlock=%u frag=%u%%\n", label, ESP.getFreeHeap(),
                 ESP.getMaxFreeBlockSize(), ESP.getHeapFragmentation());
+#endif
 }
 
 // Query the GitHub "latest release" API. Kept in its own function so that the
 // TLS client, HTTPClient and JsonDocument are all destroyed before OTA starts:
-// the OTA download needs ~17 KB of contiguous heap for BearSSL's RX buffer.
+// the OTA download needs substantial contiguous heap for the TLS RX buffer.
 static bool fetchLatestRelease(String& latestTag, String& assetUrl) {
   WiFiClientSecure client;
   client.setInsecure(); // tradeoff: accept self-signed / no cert validation
@@ -765,7 +861,11 @@ static bool fetchLatestRelease(String& latestTag, String& assetUrl) {
   http.useHTTP10(true);
   String url = "https://api.github.com/repos/" + githubOwner + "/" + githubRepo + "/releases/latest";
   http.begin(client, url);
+#if defined(ARDUINO_ARCH_ESP32)
+  http.addHeader("User-Agent", "DickieV-ESP32-C5");
+#else
   http.addHeader("User-Agent", "DickieV-ESP8266");
+#endif
   http.addHeader("Accept", "application/vnd.github+json");
 
   int httpCode = http.GET();
@@ -782,6 +882,7 @@ static bool fetchLatestRelease(String& latestTag, String& assetUrl) {
   // JSON (body, author, asset metadata...) in RAM.
   JsonDocument filter;
   filter["tag_name"] = true;
+  filter["assets"][0]["name"] = true;
   filter["assets"][0]["browser_download_url"] = true;
 
   JsonDocument doc;
@@ -796,7 +897,18 @@ static bool fetchLatestRelease(String& latestTag, String& assetUrl) {
   }
 
   latestTag = doc["tag_name"] | "";
-  assetUrl = doc["assets"][0]["browser_download_url"] | "";
+  JsonArray assets = doc["assets"].as<JsonArray>();
+#if defined(ARDUINO_ARCH_ESP32)
+  const char* expectedAsset = "firmware-esp32-c5.bin";
+#else
+  const char* expectedAsset = "firmware.bin";
+#endif
+  for (JsonObject asset : assets) {
+    if (String(asset["name"] | "") == expectedAsset) {
+      assetUrl = asset["browser_download_url"] | "";
+      break;
+    }
+  }
   return true;
 }
 
@@ -816,9 +928,20 @@ bool checkForUpdate() {
     return false;
   }
 
-  if (latestTag.length() == 0 || assetUrl.length() == 0) {
+  if (latestTag.length() == 0) {
     Serial.println("No release asset found");
     showOnLcd("OTA: no release", "asset found");
+    delay(3000);
+    return false;
+  }
+  if (assetUrl.length() == 0) {
+#if defined(ARDUINO_ARCH_ESP32)
+    Serial.printf("C5 OTA asset missing from release %s\n", latestTag.c_str());
+    showOnLcd("OTA: no C5 file", "release v" + latestTag);
+#else
+    Serial.printf("ESP8266 OTA asset missing from release %s\n", latestTag.c_str());
+    showOnLcd("OTA: no ESP file", "release v" + latestTag);
+#endif
     delay(3000);
     return false;
   }
@@ -842,20 +965,36 @@ bool checkForUpdate() {
   dlClient.setInsecure();
   dlClient.setTimeout(30000);
 
+#if defined(ARDUINO_ARCH_ESP32)
+  httpUpdate.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
+  httpUpdate.rebootOnUpdate(true);
+#else
   ESPhttpUpdate.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
   ESPhttpUpdate.rebootOnUpdate(true);
+#endif
 
   logHeap("before OTA");
-  t_httpUpdate_return ret = ESPhttpUpdate.update(dlClient, assetUrl);
+#if defined(ARDUINO_ARCH_ESP32)
+  auto ret = httpUpdate.update(dlClient, assetUrl);
+#else
+  auto ret = ESPhttpUpdate.update(dlClient, assetUrl);
+#endif
 
   switch (ret) {
     case HTTP_UPDATE_FAILED: {
+#if defined(ARDUINO_ARCH_ESP32)
+      Serial.printf("OTA failed: %s\n", httpUpdate.getLastErrorString().c_str());
+      showOnLcd("OTA failed", httpUpdate.getLastErrorString());
+#else
       Serial.printf("OTA failed: %s\n", ESPhttpUpdate.getLastErrorString().c_str());
       showOnLcd("OTA failed", ESPhttpUpdate.getLastErrorString());
+#endif
       delay(2000);
+#if !defined(ARDUINO_ARCH_ESP32)
       char sslErr[128];
       int sslCode = dlClient.getLastSSLError(sslErr, sizeof(sslErr));
       Serial.printf("SSL error %d: %s\n", sslCode, sslErr);
+#endif
       logHeap("after OTA fail");
       return false;
     }

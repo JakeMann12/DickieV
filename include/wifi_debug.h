@@ -1,7 +1,11 @@
 #pragma once
 
 #include <Arduino.h>
+#if defined(ARDUINO_ARCH_ESP32)
+#include <WiFi.h>
+#else
 #include <ESP8266WiFi.h>
+#endif
 #include <time.h>
 
 // WiFi debugging: set to 1 to skip boot animations, scan and list visible
@@ -44,7 +48,7 @@ void scanAndCheck(const Network* networks, size_t networkCount) {
     delay(4000);
     return;
   }
-  showOnLcd("Found " + String(n), "networks (2.4G)");
+  showOnLcd("Found " + String(n), "networks");
   delay(2500);
 
   for (int i = 0; i < n; ++i) {
