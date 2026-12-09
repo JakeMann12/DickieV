@@ -123,9 +123,9 @@ inline void showFailure(const String& ssid, wl_status_t status, const char* stat
   delay(4000);
 }
 
-inline void showConnected() {
+inline void showConnected(const String& networkAndBand) {
   if (!WIFI_DEBUG_LCD) return;
-  showOnLcd("OK " + WiFi.SSID(), WiFi.localIP().toString());
+  showOnLcd(networkAndBand, WiFi.localIP().toString());
   delay(4000);
 }
 

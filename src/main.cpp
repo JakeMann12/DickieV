@@ -1072,10 +1072,22 @@ void setup() {
   }
 
   if (connected) {
-#if WIFI_DEBUG_LCD
-    wifiDebug::showConnected();
+    String bandLabel;
+#if defined(ARDUINO_ARCH_ESP32)
+    bandLabel = g_wifiCurrentBand == WIFI_BAND_5_GHZ ? "5GHz" : "2.4GHz";
 #else
-    showOnLcd("WiFi connected", WiFi.localIP().toString());
+    bandLabel = "2.4GHz";
+#endif
+    String ssid = WiFi.SSID();
+    const size_t maxSsidLength = 16 - bandLabel.length() - 1;
+    if (ssid.length() > maxSsidLength) {
+      ssid = ssid.substring(0, maxSsidLength - 1) + "~";
+    }
+    String networkAndBand = ssid + " " + bandLabel;
+#if WIFI_DEBUG_LCD
+    wifiDebug::showConnected(networkAndBand);
+#else
+    showOnLcd(networkAndBand, WiFi.localIP().toString());
     delay(1000);
 #endif
   }
