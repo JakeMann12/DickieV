@@ -657,14 +657,11 @@ void setup() {
     delay(250);
   }
 
-  String todayKey = makePstDateString();
-  if (bootCache.lastDateKey[0] != '\0' && String(bootCache.lastDateKey) == todayKey &&
-      bootCache.lastGameStartIso[0] != '\0') {
-    cachedGameStartIso = String(bootCache.lastGameStartIso);
-    refreshCountdownDisplay();
-  } else {
-    fetchScore();
-  }
+  // Always scrape ESPN on boot so a mid-game power-on shows the live/final
+  // score rather than a stale countdown from the EEPROM boot cache. The boot
+  // cache is still used for WiFi connection preference (lastConnectedSsid).
+  // fetchScore() falls back to the cached game internally if scraping fails.
+  fetchScore();
 }
 
 void loop() {
