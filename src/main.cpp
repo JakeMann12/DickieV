@@ -718,6 +718,11 @@ static bool fetchNextGame(Game& out) {
       break;
     }
   }
+  // teams/{id} nextEvent omits curatedRank; scoreboard/{id} has it.
+  Game full;
+  if (out.eventId.length() > 0 && fetchGame(out.eventId, full) && full.state == "pre") {
+    out = full;
+  }
   return true;
 }
 
@@ -781,7 +786,8 @@ void fetchScore() {
       if (fetchNextGame(next)) {
         lastNextGameCheckMs = nowMs;
         if (next.eventId.length() > 0 &&
-            (next.eventId != g_game.eventId || next.startIso != g_game.startIso)) {
+            (next.eventId != g_game.eventId || next.startIso != g_game.startIso ||
+             next.myRank != g_game.myRank || next.opponentRank != g_game.opponentRank)) {
           g_game = next;
           writeBootCache(WiFi.SSID());
         }
