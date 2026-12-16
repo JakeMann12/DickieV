@@ -1122,22 +1122,32 @@ void setup() {
   // Kick off the WiFi connection attempt in the background. The startup hype
   // animation keeps running on the LCD while pollWifiConnect() drives the
   // connection attempt under the hood between animation frames.
-  beginWifiConnect();
   bool connected = false;
-  if (g_wifiActive) {
+  for (int pass = 0; pass < 2 && !connected && wifiNetworkCount > 0; ++pass) {
+    beginWifiConnect();
+    if (g_wifiActive) {
 #if WIFI_DEBUG_LCD
-    // No overall deadline: every configured network gets a full attempt.
-    while (!connected && !g_wifiExhausted) {
-      delay(100);
-      connected = pollWifiConnect();
-    }
+      // No overall deadline: every configured network gets a full attempt.
+      while (!connected && !g_wifiExhausted) {
+        delay(100);
+        connected = pollWifiConnect();
+      }
 #else
-    unsigned long connectDeadline = millis() + 40000UL;
-    while (!connected && !g_wifiExhausted && millis() < connectDeadline) {
-      preGameHype(lcd);          // startup animation keeps displaying
-      connected = pollWifiConnect();  // non-blocking; WiFi connects under the hood
-    }
+      unsigned long connectDeadline = millis() + 40000UL;
+      while (!connected && !g_wifiExhausted && millis() < connectDeadline) {
+        preGameHype(lcd);          // startup animation keeps displaying
+        connected = pollWifiConnect();  // non-blocking; WiFi connects under the hood
+      }
 #endif
+    }
+
+    if (!connected && pass == 0) {
+      if (!WiFi.disconnect()) {
+        Serial.println("WiFi disconnect failed before retry");
+      }
+      showOnLcd("WiFi failed", "Trying again...");
+      delay(2000);
+    }
   }
 
   if (connected) {
