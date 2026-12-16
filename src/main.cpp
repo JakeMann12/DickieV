@@ -43,6 +43,8 @@ const long STALE_GAME_SECS = 6L * 60L * 60L;
 // How often the countdown text is re-evaluated. The LCD is only rewritten when
 // the displayed text actually changes (i.e. once per second).
 const unsigned long COUNTDOWN_TICK_MS = 200UL;
+const unsigned long RECORD_CYCLE_INTERVAL_MS = 60UL * 1000UL;
+const unsigned long RECORD_PAGE_DURATION_MS = 5UL * 1000UL;
 
 //Seeed XIAO ESP32‑C5	Likely under $10	Small and cheap. I haven't confirmed the current price.////
 //BW16 (Realtek RTL8720DN)	About $5–8 on AliExpress (from memory, not checked)	Cheapest, but its Arduino support and documentation are much weaker. OTA and HTTPS would take more work.
@@ -95,6 +97,11 @@ struct Game {
   String opponent;  // e.g. "vs UNC" (home/neutral) or "@ UVA" (away)
   String scoreLine; // e.g. "DUKE 45 UNC 39"
   String detail;    // e.g. "14:44 - 2nd", "Final"
+  String opponentAbbr;
+  String myOverall;
+  String myConference;
+  String opponentOverall;
+  String opponentConference;
   int myRank = 0;
   int opponentRank = 0;
   int period = 0;   // 1 = 1st half, 2 = 2nd half, 3+ = overtime
@@ -106,6 +113,9 @@ static unsigned long lastGameStartCheckMs = 0;
 // millis() of the last successful next-game lookup (0 = never).
 static unsigned long lastNextGameCheckMs = 0;
 static unsigned long lastCountdownRefreshMs = 0;
+static String countdownEventId;
+static unsigned long recordCycleStartMs = 0;
+static bool recordPagesActive = false;
 static unsigned long lastNoGameHypeMs = 0;
 static BootCache bootCache = {};
 
@@ -492,11 +502,45 @@ static bool isCloseLateGame(const Game& g) {
          g.margin <= CLOSE_GAME_MARGIN;
 }
 
+static String recordLine(const String& overall, const String& conference) {
+  return String("O:") + (overall.length() ? overall : "--") +
+         " C:" + (conference.length() ? conference : "--");
+}
+
+static void countdownLines(String& line1, String& line2) {
+  unsigned long nowMs = millis();
+  if (countdownEventId != g_game.eventId) {
+    countdownEventId = g_game.eventId;
+    recordCycleStartMs = nowMs;
+    recordPagesActive = false;
+  }
+  unsigned long elapsed = nowMs - recordCycleStartMs;
+  if (!recordPagesActive && elapsed >= RECORD_CYCLE_INTERVAL_MS) {
+    recordCycleStartMs = nowMs;
+    elapsed = 0;
+    recordPagesActive = true;
+  }
+  if (recordPagesActive && elapsed < 2 * RECORD_PAGE_DURATION_MS) {
+    if (elapsed < RECORD_PAGE_DURATION_MS) {
+      line1 = String(MY_TEAM.label) + " RECORD";
+      line2 = recordLine(g_game.myOverall, g_game.myConference);
+    } else {
+      String opponent = g_game.opponentAbbr.length() ? g_game.opponentAbbr : "?";
+      line1 = opponent.substring(0, 9) + " RECORD";
+      line2 = recordLine(g_game.opponentOverall, g_game.opponentConference);
+    }
+    return;
+  }
+  recordPagesActive = false;
+  line1 = matchupLine(g_game.opponent);
+  line2 = formatCountdown(g_game.startIso);
+}
+
 static void refreshCountdownDisplay() {
   if (!isUpcoming(g_game)) return;
 
-  String line1 = matchupLine(g_game.opponent);
-  String line2 = formatCountdown(g_game.startIso);
+  String line1, line2;
+  countdownLines(line1, line2);
 
   if (line1 != g_lcdLine1) {
     showOnLcd(line1, line2);
@@ -504,8 +548,8 @@ static void refreshCountdownDisplay() {
   }
   if (line2 == g_lcdLine2) return;
 
-  // Only the countdown changed: overwrite row 2 in place (padded to clear any
-  // leftover characters) so the display ticks without flicker.
+  // Only row 2 changed: overwrite it in place (padded to clear any leftover
+  // characters) so the countdown ticks without flicker.
   g_lcdLine2 = line2;
   String padded = safeLcdLine(line2);
   while (padded.length() < 16) padded += ' ';
@@ -529,10 +573,14 @@ static void showNoGame() {
 
 static void showGame() {
   if (g_game.eventId.length() == 0) {
+    countdownEventId = "";
     showNoGame();
   } else if (isUpcoming(g_game)) {
-    showOnLcd(matchupLine(g_game.opponent), formatCountdown(g_game.startIso));
+    String line1, line2;
+    countdownLines(line1, line2);
+    showOnLcd(line1, line2);
   } else {
+    countdownEventId = "";
     showOnLcd(g_game.scoreLine, g_game.detail);
   }
 }
@@ -639,6 +687,8 @@ static void addEventFilter(JsonObject f) {
   competitor["score"] = true;
   competitor["team"]["abbreviation"] = true;
   competitor["curatedRank"]["current"] = true;
+  competitor["records"][0]["type"] = true;
+  competitor["records"][0]["summary"] = true;
 }
 
 static Game parseEvent(JsonObject ev) {
@@ -665,14 +715,26 @@ static Game parseEvent(JsonObject ev) {
     String score = s.is<JsonObject>() ? String(s["displayValue"] | "0") : String(s | "0");
     int rank = c["curatedRank"]["current"] | 99;
     if (rank < 1 || rank > 25) rank = 0;
+    String overall, conference;
+    JsonArray records = c["records"].as<JsonArray>();
+    for (JsonObject record : records) {
+      String type = record["type"] | "";
+      if (type == "total") overall = record["summary"] | "";
+      if (type == "vsconf") conference = record["summary"] | "";
+    }
     if (String(c["id"] | "") == MY_TEAM.espnId) {
       away = String(c["homeAway"] | "") == "away";
       myScore = score;
       myRank = rank;
+      g.myOverall = overall;
+      g.myConference = conference;
     } else {
       oppAbbr = c["team"]["abbreviation"] | "?";
       oppScore = score;
       opponentRank = rank;
+      g.opponentAbbr = oppAbbr;
+      g.opponentOverall = overall;
+      g.opponentConference = conference;
     }
   }
 
@@ -785,11 +847,12 @@ void fetchScore() {
       Game next;
       if (fetchNextGame(next)) {
         lastNextGameCheckMs = nowMs;
-        if (next.eventId.length() > 0 &&
-            (next.eventId != g_game.eventId || next.startIso != g_game.startIso ||
-             next.myRank != g_game.myRank || next.opponentRank != g_game.opponentRank)) {
+        if (next.eventId.length() > 0) {
+          bool cacheChanged = next.eventId != g_game.eventId || next.startIso != g_game.startIso ||
+                              next.opponent != g_game.opponent ||
+                              next.myRank != g_game.myRank || next.opponentRank != g_game.opponentRank;
           g_game = next;
-          writeBootCache(WiFi.SSID());
+          if (cacheChanged) writeBootCache(WiFi.SSID());
         }
       }
     }
